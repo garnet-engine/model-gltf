@@ -1,0 +1,275 @@
+module Garnet::GLTF
+  private class Reader
+    private def hierarchy(nodes : Array(JSON::Any))
+      parents = Array(Int32?).new(nodes.size, nil)
+      children = nodes.map do |node|
+        (node["children"]?.try(&.as_a) || [] of JSON::Any).map { |value| count(value) }
+      end
+      children.each_with_index do |refs, parent|
+        refs.each do |child|
+          raise Error.new("Invalid model child or multiple parents") if child >= nodes.size || parents[child]
+          parents[child] = parent
+        end
+      end
+      order = nodes.size.times.select { |i| parents[i].nil? }.to_a
+      cursor = 0
+      while cursor < order.size
+        order.concat(children[order[cursor]])
+        cursor += 1
+      end
+      raise Error.new("Model hierarchy cycle") unless order.size == nodes.size
+      {parents, children, order}
+    end
+
+    private def scene_nodes(children : Array(Array(Int32)), parents : Array(Int32?)) : Set(Int32)
+      scenes = list("scenes")
+      roots = if scenes.empty?
+                parents.size.times.select { |i| parents[i].nil? }.to_a
+              else
+                index = @document["scene"]?.try { |value| count(value) } || 0
+                scenes[index]["nodes"]?.try(&.as_a).try &.map { |value| count(value) } || [] of Int32
+              end
+      selected = Set(Int32).new
+      stack = roots.dup
+      until stack.empty?
+        node = stack.pop
+        next unless selected.add?(node)
+        stack.concat(children[node])
+      end
+      selected
+    end
+
+    private def transform(value : JSON::Any) : M::Transform3D | M::Mat4
+      if raw = value["matrix"]?
+        matrix(raw.as_a.map(&.as_f.to_f32))
+      else
+        location = value["translation"]?.try { |raw| components(raw, 3) } || [0_f32, 0_f32, 0_f32]
+        scale = value["scale"]?.try { |raw| components(raw, 3) } || [1_f32, 1_f32, 1_f32]
+        rotation = value["rotation"]?.try { |raw| components(raw, 4) } || [0_f32, 0_f32, 0_f32, 1_f32]
+        M::Transform3D.new(vector(location), quaternion(rotation), vector(scale))
+      end
+    end
+
+    private def vector(values : Indexable(Float32)) : M::Vec3
+      M::Vec3.new(values[0], values[1], values[2])
+    end
+
+    private def quaternion(values : Indexable(Float32)) : M::Quaternion
+      M::Quaternion.new(values[0], values[1], values[2], values[3])
+    end
+
+    private def matrix(elements : Indexable(Float32)) : M::Mat4
+      raise Error.new("Expected a 4x4 glTF matrix") unless elements.size == 16
+      M::Mat4.new { |i| elements[i] }
+    end
+
+    private def components(value : JSON::Any, size : Int32) : Array(Float32)
+      result = value.as_a.map(&.as_f.to_f32)
+      raise Error.new("Expected #{size} finite numeric components") unless result.size == size && result.all?(&.finite?)
+      result
+    end
+
+    private def mesh(entry : JSON::Any, instance_weights : Array(Float32)? = nil) : Array(A::Primitive)
+      name = entry["name"]?.try(&.as_s)
+      authored = entry["weights"]?.try { |values| values.as_a.map(&.as_f.to_f32) }
+      entry["primitives"].as_a.map do |primitive|
+        mode = primitive["mode"]?.try(&.as_i) || 4
+        raise Error.new("Only glTF triangle primitives are supported") unless mode == 4
+        attrs = primitive["attributes"]
+        positions = floats(attrs["POSITION"], 3)
+        normals = attrs["NORMAL"]?.try { |ref| floats(ref, 3) }
+        uv = attrs["TEXCOORD_0"]?.try { |ref| floats(ref, 2) }
+        indices = if accessor = primitive["indices"]?
+                    uints(accessor, 1)
+                  else
+                    Array(UInt32).new(positions.size // 3) { |i| i.to_u32 }
+                  end
+        joints = attrs["JOINTS_0"]?
+        weights = attrs["WEIGHTS_0"]?
+        if joints.nil? != weights.nil?
+          raise Error.new("glTF skinning needs both JOINTS_0 and WEIGHTS_0")
+        end
+        binding = A::Weights.new(uints(joints, 4), floats(weights, 4)) if joints && weights
+        @warnings.add("Vertex color, tangents or extra joint weights are outside the material profile") if attrs["COLOR_0"]? || attrs["TANGENT"]? || attrs["WEIGHTS_1"]?
+        geometry = G::Mesh3D.new(G::Stream(Float32).new(positions), G::Stream(UInt32).new(indices),
+          uvs: uv.try { |values| G::Stream(Float32).new(values) }, normals: normals.try { |values| G::Stream(Float32).new(values) })
+        style, surface_inputs = if reference = primitive["material"]?
+                                  id = count(reference)
+                                  @materials[id] ||= material(list("materials")[id])
+                                else
+                                  {G::Material3D.new(double_sided: false, physical: G::PhysicalMaterial3D.new(metallic: 1_f32, roughness: 1_f32)), nil}
+                                end
+        raise Error.new("Textured glTF primitive requires TEXCOORD_0") if (style.texture || style.physical_maps.any?) && !uv
+        morph = primitive["targets"]?.try do |targets|
+          deltas = targets.as_a.map do |target|
+            @warnings.add("Morph tangents are outside the material profile") if target["TANGENT"]?
+            pos = target["POSITION"]?.try { |ref| G::Stream(Float32).new(floats(ref, 3)) }
+            normal = target["NORMAL"]?.try { |ref| G::Stream(Float32).new(floats(ref, 3)) }
+            A::MorphTarget.new(pos, normal)
+          end
+          A::MorphSet.new(geometry, deltas, @morph_weights || instance_weights || authored || [] of Float32)
+        end
+        A::Primitive.new(morph.try(&.default_mesh) || geometry, style, name, binding, morph, surface_inputs)
+      end
+    end
+
+    private def material(entry : JSON::Any) : Tuple(G::Material3D, A::SurfaceInputs)
+      pbr = entry["pbrMetallicRoughness"]?
+      factor = pbr.try(&.["baseColorFactor"]?).try { |raw| components(raw, 4) } || [1_f32, 1_f32, 1_f32, 1_f32]
+      tint = Garnet::Color.new(factor[0], factor[1], factor[2], factor[3])
+      sampler = G::Sampler3D.new
+      texture = nil
+      if descriptor = pbr.try(&.["baseColorTexture"]?)
+        unless (descriptor["texCoord"]?.try(&.as_i) || 0) == 0 && !descriptor["extensions"]?
+          raise Error.new("Only untransformed TEXCOORD_0 base textures are supported")
+        end
+        resource = list("textures")[count(descriptor["index"])]
+        sampler = resource["sampler"]?.try { |ref| filtering(list("samplers")[count(ref)]) } || G::Sampler3D.new(wrap_u: :repeat, wrap_v: :repeat)
+        texture = load_texture(count(resource["source"]))
+      end
+      mode = case entry["alphaMode"]?.try(&.as_s) || "OPAQUE"
+             when "OPAQUE" then G::Alpha3D::Opaque
+             when "MASK"   then G::Alpha3D::Cutout
+             when "BLEND"  then G::Alpha3D::Blend
+             else               raise Error.new("Unknown glTF alphaMode")
+             end
+      normal = entry["normalTexture"]?
+      occlusion = entry["occlusionTexture"]?
+      factor = entry["emissiveFactor"]?.try { |value| components(value, 3) } || [0_f32, 0_f32, 0_f32]
+      emission = entry["extensions"]?.try(&.["KHR_materials_emissive_strength"]?).try(&.["emissiveStrength"]?)
+      extras = A::SurfaceInputs.new(
+        name: entry["name"]?.try(&.as_s),
+        metallic: material_number(pbr.try(&.["metallicFactor"]?), 0_f32..1_f32),
+        roughness: material_number(pbr.try(&.["roughnessFactor"]?), 0_f32..1_f32),
+        metallic_roughness_texture: texture_input(pbr.try(&.["metallicRoughnessTexture"]?)),
+        normal_texture: texture_input(normal), normal_scale: material_number(normal.try(&.["scale"]?)),
+        occlusion_texture: texture_input(occlusion), occlusion_strength: material_number(occlusion.try(&.["strength"]?), 0_f32..1_f32),
+        emissive_texture: texture_input(entry["emissiveTexture"]?),
+        emissive: Garnet::Color.new(factor[0], factor[1], factor[2], 1_f32),
+        emissive_strength: material_number(emission, 0_f32..Float32::MAX))
+      emission_color = extras.emissive
+      strength = extras.emissive_strength
+      physical = G::PhysicalMaterial3D.new(metallic: extras.metallic, roughness: extras.roughness,
+        emission: Garnet::Color.new(emission_color.red * strength, emission_color.green * strength, emission_color.blue * strength, 1_f32),
+        metallic_roughness_map: material_map(extras.metallic_roughness_texture, G::ColorSpace::Linear),
+        normal_map: material_map(extras.normal_texture, G::ColorSpace::Linear),
+        occlusion_map: material_map(extras.occlusion_texture, G::ColorSpace::Linear),
+        emissive_map: material_map(extras.emissive_texture, G::ColorSpace::SRGB),
+        normal_scale: extras.normal_scale, occlusion_strength: extras.occlusion_strength)
+      style = G::Material3D.new(tint, texture, sampler, mode, entry["alphaCutoff"]?.try(&.as_f.to_f32) || 0.5_f32,
+        !!entry["extensions"]?.try(&.["KHR_materials_unlit"]?), entry["doubleSided"]?.try(&.as_bool) || false,
+        physical: physical)
+      {style, extras}
+    end
+
+    private def material_map(input : A::TextureInput?, space : G::ColorSpace) : G::MaterialMap3D?
+      return unless input && (decoder = @decoder)
+      unless input.tex_coord == 0 && input.offset == {0_f32, 0_f32} && input.scale == {1_f32, 1_f32} && input.rotation == 0
+        @warnings.add("Built-in physical maps require untransformed TEXCOORD_0")
+        return
+      end
+      texture = @material_maps[{input.source, space}] ||= G::Texture.load(input.source, MapImageDecoder.new(decoder, space))
+      G::MaterialMap3D.new(texture, input.sampler)
+    end
+
+    private def material_number(value : JSON::Any?, range : Range(Float32, Float32)? = nil) : Float32
+      number = value.try(&.as_f.to_f32) || 1_f32
+      raise Error.new("Invalid glTF material factor") unless number.finite? && (!range || range.includes?(number))
+      number
+    end
+
+    private def texture_input(descriptor : JSON::Any?) : A::TextureInput?
+      return unless descriptor
+      texture = list("textures")[count(descriptor["index"])]
+      sampler = texture["sampler"]?.try { |ref| filtering(list("samplers")[count(ref)]) } ||
+                G::Sampler3D.new(wrap_u: :repeat, wrap_v: :repeat)
+      transform = descriptor["extensions"]?.try(&.["KHR_texture_transform"]?)
+      coord = transform.try(&.["texCoord"]?) || descriptor["texCoord"]?
+      offset = transform.try(&.["offset"]?).try { |value| components(value, 2) } || [0_f32, 0_f32]
+      scale = transform.try(&.["scale"]?).try { |value| components(value, 2) } || [1_f32, 1_f32]
+      rotation = transform.try(&.["rotation"]?).try(&.as_f.to_f32) || 0_f32
+      raise Error.new("Expected a finite texture rotation") unless rotation.finite?
+      A::TextureInput.new(optional_image(count(texture["source"])), sampler, coord.try { |ref| count(ref) } || 0,
+        {offset[0], offset[1]}, {scale[0], scale[1]}, rotation)
+    end
+
+    private def optional_image(index : Int32) : Content::Source
+      @optional_images[index] ||= begin
+        image = list("images")[index]
+        if uri = image["uri"]?
+          if uri.as_s.starts_with?("data:")
+            resolve_uri(uri.as_s)
+          else
+            DeferredImage.new(URI.decode(uri.as_s), @resolve)
+          end
+        else
+          data, _ = view(image["bufferView"])
+          Content::MemorySource.new(data)
+        end
+      end
+    end
+
+    private def wrap(value) : G::Wrap3D
+      case value.try(&.as_i) || 10497
+      when 33071 then G::Wrap3D::Clamp
+      when 33648 then G::Wrap3D::Mirror
+      when 10497 then G::Wrap3D::Repeat
+      else            raise Error.new("Unknown glTF sampler wrap")
+      end
+    end
+
+    private def filtering(entry : JSON::Any) : G::Sampler3D
+      filter = entry["magFilter"]?.try(&.as_i) == 9728 ? G::Filter::Nearest : G::Filter::Linear
+      G::Sampler3D.new(filter, wrap(entry["wrapS"]?), wrap(entry["wrapT"]?))
+    end
+
+    private def load_texture(index : Int32) : G::Texture
+      @textures[index] ||= begin
+        decoder = @decoder || raise Error.new("glTF textures require an image decoder")
+        image = list("images")[index]
+        source = if uri = image["uri"]?
+                   resolve_uri(uri.as_s)
+                 else
+                   data, _ = view(image["bufferView"])
+                   Content::MemorySource.new(data)
+                 end
+        G::Texture.load(source, decoder)
+      end
+    end
+
+    private def animation(entry : JSON::Any, remap : Array(Int32), nodes : Array(A::Node)) : A::Clip
+      samplers = entry["samplers"].as_a
+      channels = entry["channels"].as_a.compact_map do |channel|
+        target = channel["target"]
+        path = target["path"].as_s
+        sampler = samplers[count(channel["sampler"])]
+        interpolation = sampler["interpolation"]?.try(&.as_s) || "LINEAR"
+        raise Error.new("Unknown glTF channel interpolation") unless {"LINEAR", "STEP", "CUBICSPLINE"}.includes?(interpolation)
+        times = floats(sampler["input"], 1).map { |seconds| seconds.seconds }
+        node = remap[count(target["node"])]
+        output = sampler["output"]
+        if path == "weights"
+          next if nodes[node].primitives.empty?
+          arity = nodes[node].primitives.first.morph.try(&.size) || raise Error.new("Morph animation requires mesh targets")
+          next A::Channel.weights(node, times, floats(output, 1), arity, step: interpolation == "STEP", cubic: interpolation == "CUBICSPLINE")
+        end
+        if interpolation == "CUBICSPLINE"
+          next case path
+          when "translation" then A::Channel.cubic_translation(node, times, floats(output, 3))
+          when "scale"       then A::Channel.cubic_scale(node, times, floats(output, 3))
+          when "rotation"    then A::Channel.cubic_rotation(node, times, floats(output, 4))
+          else                    raise Error.new("Unknown glTF animation target #{path}")
+          end
+        end
+        step = interpolation == "STEP"
+        case path
+        when "translation" then A::Channel.translation(node, times, floats(output, 3).each_slice(3).map { |v| vector(v) }.to_a, step)
+        when "scale"       then A::Channel.scale(node, times, floats(output, 3).each_slice(3).map { |v| vector(v) }.to_a, step)
+        when "rotation"    then A::Channel.rotation(node, times, floats(output, 4).each_slice(4).map { |v| quaternion(v) }.to_a, step)
+        else                    raise Error.new("Unknown glTF animation target #{path}")
+        end
+      end
+      A::Clip.new(entry["name"]?.try(&.as_s), channels)
+    end
+  end
+end
