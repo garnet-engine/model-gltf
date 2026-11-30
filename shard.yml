@@ -4,6 +4,8 @@ crystal: ">= 1.19.1"
 license: MIT
 dependencies:
   garnet-model:
-    path: ../model
+    github: garnet-engine/model
+    branch: main
   garnet-content:
-    path: ../content
+    github: garnet-engine/content
+    branch: main
