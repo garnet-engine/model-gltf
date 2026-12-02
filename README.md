@@ -16,7 +16,11 @@ asset = Garnet::GLTF.load(source, decoder: Garnet::Graphics::STBDecoder.new)
 ```
 
 Requiring the shard registers a default `"model"` importer for `.glb`
-(see [content](../content/README.md#default-importers)). `.gltf` files
+(`GLTF::IMPORTER`, see [content](../content/README.md#default-importers)).
+It decodes textures with `Graphics::ImageDecoder.default?` (set by
+`garnet-graphics-stb`), resolves external images next to the file, and
+makes thumbnails by rendering the model's meshes on the CPU
+(`Graphics::Thumbnail.render`). `.gltf` files
 usually reference external buffers, so track embedded ones explicitly with
 `database.track(path, "model")`.
 
