@@ -51,6 +51,10 @@ describe Garnet::GLTF do
     importer = Garnet::Content::Importer.default?("model").should_not be_nil
     importer.extensions.should eq([".glb"])
     importer.import(Garnet::Content::MemorySource.new(document.to_slice), importer.default_settings, IO::Memory.new)
+    thumbnail = importer.thumbnail(Garnet::Content::MemorySource.new(document.to_slice), importer.default_settings) || fail "No thumbnail"
+    image = Garnet::Graphics::Thumbnail.decode(thumbnail) || fail "Not a thumbnail"
+    {image.width, image.height}.should eq({Garnet::Graphics::Thumbnail::SIZE, Garnet::Graphics::Thumbnail::SIZE})
+    image.bytes.each_slice(4).any? { |pixel| pixel[3] == 255 }.should be_true
     pose = asset.pose(0.5.seconds, clip: asset.clips.first)
     pose.draws.first.skin.not_nil!.packed_matrices[12].should eq(1_f32)
     pose.joint_matrix(1)[0, 3].should eq(1_f32)
