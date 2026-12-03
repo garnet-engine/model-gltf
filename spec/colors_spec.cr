@@ -105,9 +105,9 @@ describe "glTF texture coordinate sets" do
     draw = asset.pose.draws.first
     draw.mesh.uv_set_count.should eq(2)
     draw.material.uv_set.should eq(1)
-    physical = draw.material.physical.not_nil!
-    physical.occlusion_map.not_nil!.uv_set.should eq(1)
-    physical.normal_map.not_nil!.uv_set.should eq(0)
+    physical = draw.material.physical || raise "Expected a physical material"
+    physical.occlusion_map.try(&.uv_set).should eq(1)
+    physical.normal_map.try(&.uv_set).should eq(0)
     draw.material.physical_uv_sets.should eq(StaticArray[0_f32, 0_f32, 1_f32, 0_f32])
 
     expect_raises(Garnet::GLTF::Error, "TEXCOORD_0 to TEXCOORD_3") do
