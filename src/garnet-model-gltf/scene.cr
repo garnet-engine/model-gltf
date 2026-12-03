@@ -91,10 +91,12 @@ module Garnet::GLTF
           raise Error.new("glTF skinning needs both JOINTS_0 and WEIGHTS_0")
         end
         binding = A::Weights.new(uints(joints, 4), floats(weights, 4)) if joints && weights
-        @warnings.add("Vertex color, tangents or extra joint weights are outside the material profile") if attrs["COLOR_0"]? || attrs["TANGENT"]? || attrs["WEIGHTS_1"]?
+        @warnings.add("Tangents or extra joint weights are outside the material profile") if attrs["TANGENT"]? || attrs["WEIGHTS_1"]?
+        @warnings.add("Vertex colour sets past COLOR_0 are skipped") if attrs["COLOR_1"]?
+        colors = attrs["COLOR_0"]?.try { |ref| vertex_colors(ref) }
         geometry = G::Mesh3D.new(G::Stream(Float32).new(positions), G::Stream(UInt32).new(indices),
           uvs: uv.try { |values| G::Stream(Float32).new(values) }, normals: normals.try { |values| G::Stream(Float32).new(values) },
-          extra_uvs: extra_uvs)
+          colors: colors.try { |values| G::Stream(Float32).new(values) }, extra_uvs: extra_uvs)
         style, surface_inputs = if reference = primitive["material"]?
                                   id = count(reference)
                                   @materials[id] ||= material(list("materials")[id])
@@ -131,15 +133,35 @@ module Garnet::GLTF
       end
     end
 
+    # Reads COLOR_0 (linear RGB or RGBA: float, or normalized unsigned byte
+    # or short) as RGBA, with opaque alpha for RGB.
+    private def vertex_colors(ref : JSON::Any) : Array(Float32)
+      accessor = list("accessors")[count(ref)]
+      arity = case accessor["type"].as_s
+              when "VEC3" then 3
+              when "VEC4" then 4
+              else             raise Error.new("glTF COLOR_0 must be VEC3 or VEC4")
+              end
+      type = count(accessor["componentType"])
+      unless type == 5126 || ({5121, 5123}.includes?(type) && accessor["normalized"]?.try(&.as_bool))
+        raise Error.new("glTF COLOR_0 must be float or normalized unsigned byte or short")
+      end
+      values = floats(ref, arity)
+      return values if arity == 4
+      Array(Float32).new(values.size // 3 * 4) { |index| index % 4 == 3 ? 1_f32 : values[index // 4 * 3 + index % 4] }
+    end
+
     private def material(entry : JSON::Any) : Tuple(G::Material3D, A::SurfaceInputs)
       pbr = entry["pbrMetallicRoughness"]?
       factor = pbr.try(&.["baseColorFactor"]?).try { |raw| components(raw, 4) } || [1_f32, 1_f32, 1_f32, 1_f32]
       tint = Garnet::Color.new(factor[0], factor[1], factor[2], factor[3])
       sampler = G::Sampler3D.new
       texture = nil
+      uv_set = 0
       if descriptor = pbr.try(&.["baseColorTexture"]?)
-        unless (descriptor["texCoord"]?.try(&.as_i) || 0) == 0 && !descriptor["extensions"]?
-          raise Error.new("Only untransformed TEXCOORD_0 base textures are supported")
+        uv_set = descriptor["texCoord"]?.try(&.as_i) || 0
+        unless 0 <= uv_set < G::Mesh3D::MAX_UV_SETS && !descriptor["extensions"]?
+          raise Error.new("Only untransformed base textures on TEXCOORD_0 to TEXCOORD_#{G::Mesh3D::MAX_UV_SETS - 1} are supported")
         end
         resource = list("textures")[count(descriptor["index"])]
         sampler = resource["sampler"]?.try { |ref| filtering(list("samplers")[count(ref)]) } || G::Sampler3D.new(wrap_u: :repeat, wrap_v: :repeat)
@@ -176,18 +198,19 @@ module Garnet::GLTF
         normal_scale: extras.normal_scale, occlusion_strength: extras.occlusion_strength)
       style = G::Material3D.new(tint, texture, sampler, mode, entry["alphaCutoff"]?.try(&.as_f.to_f32) || 0.5_f32,
         !!entry["extensions"]?.try(&.["KHR_materials_unlit"]?), entry["doubleSided"]?.try(&.as_bool) || false,
-        physical: physical)
+        physical: physical, uv_set: uv_set)
       {style, extras}
     end
 
     private def material_map(input : A::TextureInput?, space : G::ColorSpace) : G::MaterialMap3D?
       return unless input && (decoder = @decoder)
-      unless input.tex_coord == 0 && input.offset == {0_f32, 0_f32} && input.scale == {1_f32, 1_f32} && input.rotation == 0
-        @warnings.add("Built-in physical maps require untransformed TEXCOORD_0")
+      unless input.tex_coord < G::Mesh3D::MAX_UV_SETS && input.offset == {0_f32, 0_f32} && input.scale == {1_f32, 1_f32} && input.rotation == 0
+        @warnings.add("Built-in physical maps require untransformed TEXCOORD_0 to TEXCOORD_#{G::Mesh3D::MAX_UV_SETS - 1}")
         return
       end
       texture = @material_maps[{input.source, space}] ||= G::Texture.load(input.source, MapImageDecoder.new(decoder, space))
-      G::MaterialMap3D.new(texture, input.sampler)
+      # A lightmap-style occlusion texture on texCoord 1 samples UV set 1.
+      G::MaterialMap3D.new(texture, input.sampler, uv_set: input.tex_coord)
     end
 
     private def material_number(value : JSON::Any?, range : Range(Float32, Float32)? = nil) : Float32

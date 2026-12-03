@@ -7,8 +7,13 @@ Up to four UV sets load per primitive: `TEXCOORD_0` into `mesh.uvs` and
 `TEXCOORD_1` onward into `mesh.extra_uvs` (read with `mesh.uv_set(n)`).
 Sets past the limit are skipped with a warning, and sets not numbered
 consecutively from `TEXCOORD_0` are an error. `write_glb` writes every set
-back out. Renderers don't draw with extra sets yet; they are there for
-lightmap bakers, painting tools and custom pipelines.
+back out. A texture's glTF `texCoord` becomes its `Material3D#uv_set` or
+`MaterialMap3D#uv_set`, so an occlusion texture on `texCoord: 1` (a baked
+lightmap) samples the second set on every renderer.
+`COLOR_0` (RGB or RGBA; float, or normalized unsigned byte or short) loads
+into `mesh.colors` as linear RGBA, with opaque alpha for RGB, and multiplies
+into the material colour. `write_glb` writes it back out; `COLOR_1` onward is
+skipped with a warning.
 The importer reads interleaved and sparse accessors. It bakes default morph
 weights once and samples animated position and normal morphs before
 skinning. Clip fades blend morph weights and joint transforms together.
@@ -37,9 +42,8 @@ bundle works through the same interface. Unsupported required extensions
 produce errors. Handled omissions are reported in `asset.warnings`.
 The built-in material shades base color, metallic and roughness factors,
 and emissive color and strength. It supports cutout, blended alpha, and
-unlit materials. With an image decoder, it binds untransformed primary-UV
-normal, metallic/roughness, occlusion, and emissive textures using their
-authored samplers. Data maps remain linear and emissive images use sRGB.
+unlit materials. With an image decoder, it binds untransformed normal, metallic/roughness, occlusion, and emissive textures using their
+authored samplers and UV sets (`TEXCOORD_0` to `TEXCOORD_3`). Data maps remain linear and emissive images use sRGB.
 `primitive.surface_inputs` retains the encoded references, UV sets and
 transforms for other material pipelines.
 
