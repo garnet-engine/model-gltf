@@ -79,6 +79,7 @@ module Garnet::GLTF
         positions = floats(attrs["POSITION"], 3)
         normals = attrs["NORMAL"]?.try { |ref| floats(ref, 3) }
         uv = attrs["TEXCOORD_0"]?.try { |ref| floats(ref, 2) }
+        extra_uvs = extra_uv_sets(attrs)
         indices = if accessor = primitive["indices"]?
                     uints(accessor, 1)
                   else
@@ -92,7 +93,8 @@ module Garnet::GLTF
         binding = A::Weights.new(uints(joints, 4), floats(weights, 4)) if joints && weights
         @warnings.add("Vertex color, tangents or extra joint weights are outside the material profile") if attrs["COLOR_0"]? || attrs["TANGENT"]? || attrs["WEIGHTS_1"]?
         geometry = G::Mesh3D.new(G::Stream(Float32).new(positions), G::Stream(UInt32).new(indices),
-          uvs: uv.try { |values| G::Stream(Float32).new(values) }, normals: normals.try { |values| G::Stream(Float32).new(values) })
+          uvs: uv.try { |values| G::Stream(Float32).new(values) }, normals: normals.try { |values| G::Stream(Float32).new(values) },
+          extra_uvs: extra_uvs)
         style, surface_inputs = if reference = primitive["material"]?
                                   id = count(reference)
                                   @materials[id] ||= material(list("materials")[id])
@@ -110,6 +112,22 @@ module Garnet::GLTF
           A::MorphSet.new(geometry, deltas, @morph_weights || instance_weights || authored || [] of Float32)
         end
         A::Primitive.new(morph.try(&.default_mesh) || geometry, style, name, binding, morph, surface_inputs)
+      end
+    end
+
+    # Reads TEXCOORD_1 onward into `Mesh3D#extra_uvs`, up to
+    # `Mesh3D::MAX_UV_SETS` sets in all. glTF numbers sets consecutively from
+    # TEXCOORD_0; sets past the limit are skipped with a warning.
+    private def extra_uv_sets(attrs : JSON::Any) : Array(G::Stream(Float32))
+      numbers = attrs.as_h.keys.compact_map { |key| key.lchop?("TEXCOORD_").try(&.to_i?) }.sort!
+      unless numbers.each_with_index.all? { |number, index| number == index }
+        raise Error.new("glTF TEXCOORD sets must be numbered consecutively from TEXCOORD_0")
+      end
+      if numbers.size > G::Mesh3D::MAX_UV_SETS
+        @warnings.add("UV sets past TEXCOORD_#{G::Mesh3D::MAX_UV_SETS - 1} are skipped")
+      end
+      (1...::Math.min(numbers.size, G::Mesh3D::MAX_UV_SETS)).map do |index|
+        G::Stream(Float32).new(floats(attrs["TEXCOORD_#{index}"], 2))
       end
     end
 

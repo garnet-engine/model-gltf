@@ -3,6 +3,12 @@
 `require "garnet-model-gltf"` decodes glTF 2.0 and GLB into
 `Garnet::Model::Asset`. Positions, UVs, normals, indices, node transforms,
 base color textures, skins and animation share the procedural model API.
+Up to four UV sets load per primitive: `TEXCOORD_0` into `mesh.uvs` and
+`TEXCOORD_1` onward into `mesh.extra_uvs` (read with `mesh.uv_set(n)`).
+Sets past the limit are skipped with a warning, and sets not numbered
+consecutively from `TEXCOORD_0` are an error. `write_glb` writes every set
+back out. Renderers don't draw with extra sets yet; they are there for
+lightmap bakers, painting tools and custom pipelines.
 The importer reads interleaved and sparse accessors. It bakes default morph
 weights once and samples animated position and normal morphs before
 skinning. Clip fades blend morph weights and joint transforms together.
