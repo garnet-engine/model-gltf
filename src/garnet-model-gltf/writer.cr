@@ -4,7 +4,7 @@ module Garnet::GLTF
   # Writes an array of `Garnet::Graphics::Draw3D` primitives to a standard
   # binary glTF 2.0 (`.glb`) stream.
   #
-  # Preserves geometry (positions, normals, UVs, vertex colors, uint32 indices),
+  # Preserves geometry (positions, normals, every UV set, vertex colors, uint32 indices),
   # per-draw transforms, material tint/roughness/metallic/emissive/alpha/doubleSided,
   # and optional external texture URIs (supplied via *texture_uris* mapping
   # `texture.object_id => relative_uri`).
@@ -55,6 +55,9 @@ module Garnet::GLTF
         end
         if uvs = mesh.uvs
           attrs["TEXCOORD_0"] = JSON::Any.new(append_vec2_accessor(uvs.to_a).to_i64)
+        end
+        mesh.extra_uvs.each_with_index(1) do |set, index|
+          attrs["TEXCOORD_#{index}"] = JSON::Any.new(append_vec2_accessor(set.to_a).to_i64)
         end
         if colors = mesh.colors
           attrs["COLOR_0"] = JSON::Any.new(append_vec4_accessor(colors.to_a).to_i64)
