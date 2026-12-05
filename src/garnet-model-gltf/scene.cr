@@ -91,12 +91,14 @@ module Garnet::GLTF
           raise Error.new("glTF skinning needs both JOINTS_0 and WEIGHTS_0")
         end
         binding = A::Weights.new(uints(joints, 4), floats(weights, 4)) if joints && weights
-        @warnings.add("Tangents or extra joint weights are outside the material profile") if attrs["TANGENT"]? || attrs["WEIGHTS_1"]?
+        @warnings.add("Extra joint weights past WEIGHTS_0 are outside the material profile") if attrs["WEIGHTS_1"]?
         @warnings.add("Vertex colour sets past COLOR_0 are skipped") if attrs["COLOR_1"]?
         colors = attrs["COLOR_0"]?.try { |ref| vertex_colors(ref) }
+        tangents = attrs["TANGENT"]?.try { |ref| floats(ref, 4) }
         geometry = G::Mesh3D.new(G::Stream(Float32).new(positions), G::Stream(UInt32).new(indices),
           uvs: uv.try { |values| G::Stream(Float32).new(values) }, normals: normals.try { |values| G::Stream(Float32).new(values) },
-          colors: colors.try { |values| G::Stream(Float32).new(values) }, extra_uvs: extra_uvs)
+          colors: colors.try { |values| G::Stream(Float32).new(values) }, extra_uvs: extra_uvs,
+          tangents: tangents.try { |values| G::Stream(Float32).new(values) })
         style, surface_inputs = if reference = primitive["material"]?
                                   id = count(reference)
                                   @materials[id] ||= material(list("materials")[id])
