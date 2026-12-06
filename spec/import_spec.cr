@@ -128,10 +128,13 @@ it "samples multiple glTF morph weights and blends with the authored fit" do
     JSON
   asset = Garnet::GLTF.load(Garnet::Content::MemorySource.new(source.to_slice))
   rest = asset.pose
-  rest.draws.first.mesh.positions.to_a[0, 3].should eq([0.5_f32, 0_f32, 0_f32])
+  rest.draws.first.morph_weights.should eq([0.25_f32, 0_f32])
+  rest.draws(gpu_morphs: false).first.mesh.positions.to_a[0, 3].should eq([0.5_f32, 0_f32, 0_f32])
   animated = asset.pose(0.5.seconds, clip: asset.clips.first)
-  animated.draws.first.mesh.positions.to_a[0, 3].should eq([1_f32, 1_f32, 0_f32])
-  rest.blend(animated, 0.5_f32).draws.first.mesh.positions.to_a[0, 3].should eq([0.75_f32, 0.5_f32, 0_f32])
+  animated.draws.first.morph_weights.should eq([0.5_f32, 0.25_f32])
+  animated.draws(gpu_morphs: false).first.mesh.positions.to_a[0, 3].should eq([1_f32, 1_f32, 0_f32])
+  rest.blend(animated, 0.5_f32).draws.first.morph_weights.should eq([0.375_f32, 0.125_f32])
+  rest.blend(animated, 0.5_f32).draws(gpu_morphs: false).first.mesh.positions.to_a[0, 3].should eq([0.75_f32, 0.5_f32, 0_f32])
   asset.warnings.should be_empty
 end
 
