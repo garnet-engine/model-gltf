@@ -14,6 +14,7 @@ module Garnet::GLTF
   # external images beside it. Its thumbnail is the model's meshes rendered
   # on the CPU (`Graphics::Thumbnail.render`).
   IMPORTER = Content::LoaderImporter(Model::Asset).new("model", [".glb"],
+    version: 2,
     thumbnail: ->(source : Content::Source, _settings : JSON::Any) {
       Graphics::Thumbnail.render(import_asset(source).pose.draws(gpu_skinning: false)).as(Bytes?)
     }) { |source, _settings| import_asset(source) }
