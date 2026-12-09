@@ -300,7 +300,7 @@ module Garnet::GLTF
 
     private def default_sampler : G::Sampler3D
       if @mipmaps
-        G::Sampler3D.trilinear(G::Wrap3D::Repeat, G::Wrap3D::Repeat, anisotropy: 4)
+        G::Sampler3D.trilinear(G::Wrap3D::Repeat, G::Wrap3D::Repeat, anisotropy: 8)
       else
         G::Sampler3D.new(wrap_u: :repeat, wrap_v: :repeat)
       end
@@ -324,7 +324,7 @@ module Garnet::GLTF
                    end
                  end
       mip = G::MipFilter::None unless @mipmaps
-      aniso = (!mip.none? && min.linear?) ? 4 : 1
+      aniso = (!mip.none? && min.linear?) ? 8 : 1
       G::Sampler3D.new(mag, wrap(entry["wrapS"]?), wrap(entry["wrapT"]?), min: min, mag: mag, mip: mip, anisotropy: aniso)
     end
 
