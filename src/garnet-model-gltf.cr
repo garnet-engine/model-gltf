@@ -1,5 +1,6 @@
 require "json"
 require "base64"
+require "digest/sha256"
 require "uri"
 require "garnet-content"
 require "garnet-model"
@@ -124,7 +125,8 @@ module Garnet::GLTF
   # Loads *source* for the importer, resolving external URIs next to a
   # file source and applying import *settings* (mipmaps, max_texture_size, LODs).
   def self.import_asset(source : Content::Source, settings : JSON::Any = IMPORTER.default_settings, *,
-                        generate_lods : Bool? = nil) : Model::Asset
+                        generate_lods : Bool? = nil,
+                        texture_cache : Hash(String, Graphics::Texture)? = nil) : Model::Asset
     resolve = if source.is_a?(Content::FileSource)
                 directory = File.dirname(source.path)
                 ->(uri : String) { Content::FileSource.new(File.join(directory, URI.decode(uri))).as(Content::Source) }
@@ -135,7 +137,8 @@ module Garnet::GLTF
     gen = generate_lods.nil? ? opts.generate_lods : generate_lods
     load(source, resolve: resolve, decoder: Graphics::ImageDecoder.default?,
       mipmaps: mipmaps, max_texture_size: opts.max_texture_size,
-      generate_lods: gen, lod_settings: opts.to_lod_settings)
+      generate_lods: gen, lod_settings: opts.to_lod_settings,
+      texture_cache: texture_cache)
   end
 
   private def self.settings_int(settings : JSON::Any, key : String, default : Int32) : Int32

@@ -235,7 +235,7 @@ module Garnet::GLTF
         @warnings.add("Built-in physical maps require untransformed TEXCOORD_0 to TEXCOORD_#{G::Mesh3D::MAX_UV_SETS - 1}")
         return
       end
-      texture = @material_maps[{input.source, space, normal_map}] ||= begin
+      texture = @material_maps[{input.source, space, normal_map}] ||= cached_texture(input.source, space, normal_map: normal_map) do
         effective = texture_decoder(decoder, space, normal_map: normal_map)
         G::Texture.load(input.source, effective, mipmaps: @mipmaps)
       end
@@ -338,9 +338,24 @@ module Garnet::GLTF
                    data, _ = view(image["bufferView"])
                    Content::MemorySource.new(data)
                  end
-        effective = texture_decoder(decoder, nil, normal_map: false)
-        G::Texture.load(source, effective, mipmaps: @mipmaps)
+        cached_texture(source, nil, normal_map: false) do
+          effective = texture_decoder(decoder, nil, normal_map: false)
+          G::Texture.load(source, effective, mipmaps: @mipmaps)
+        end
       end
+    end
+
+    private def cached_texture(source : Content::Source, space : G::ColorSpace?, *, normal_map : Bool, & : -> G::Texture) : G::Texture
+      cache = @texture_cache
+      return yield unless cache
+      resolved = source.is_a?(DeferredImage) ? source.resolved_source : source
+      identity = if resolved.is_a?(Content::FileSource)
+                   "file:#{File.expand_path(resolved.path)}"
+                 else
+                   "sha256:#{Digest::SHA256.hexdigest(resolved.open(&.getb_to_end))}"
+                 end
+      key = "#{identity}|#{space || :default}|#{normal_map}|#{@mipmaps}|#{@max_texture_size}"
+      cache[key] ||= yield
     end
 
     private def animation(entry : JSON::Any, remap : Array(Int32), nodes : Array(A::Node)) : A::Clip

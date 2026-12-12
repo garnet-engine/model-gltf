@@ -322,4 +322,26 @@ describe "Garnet::GLTF build-time cooker, LOD loader, and PBR downsampling" do
     orig_t = mesh.tangents || fail "missing orig tangents"
     reloaded_t.to_a.should eq(orig_t.to_a)
   end
+
+  it "shares decoded GPU textures across GLB loads via texture_cache with mipmaps and 8x anisotropy" do
+    raw = build_pbr_highpoly_glb
+    decoder = SimplePNGDecoder.new
+    cache = {} of String => G::Texture
+
+    first = Garnet::GLTF.load(Garnet::Content::MemorySource.new(raw), decoder: decoder, texture_cache: cache)
+    second = Garnet::GLTF.load(Garnet::Content::MemorySource.new(raw), decoder: decoder, texture_cache: cache)
+
+    m1 = first.nodes[0].primitives[0].material
+    m2 = second.nodes[0].primitives[0].material
+    t1 = m1.texture || fail "missing first base texture"
+    t2 = m2.texture || fail "missing second base texture"
+    t1.resource.object_id.should eq(t2.resource.object_id)
+    t1.resource.mipmaps?.should be_true
+    m1.sampler.anisotropy.should eq(8)
+
+    n1 = m1.physical.try(&.normal_map).try(&.texture) || fail "missing first normal map"
+    n2 = m2.physical.try(&.normal_map).try(&.texture) || fail "missing second normal map"
+    n1.resource.object_id.should eq(n2.resource.object_id)
+    n1.resource.mipmaps?.should be_true
+  end
 end
