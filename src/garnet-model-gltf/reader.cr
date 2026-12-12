@@ -22,11 +22,12 @@ module Garnet::GLTF
                 mipmaps : Bool = true, max_texture_size : Int32 = 0,
                 generate_lods : Bool = false,
                 lod_settings : A::LODSettings = A::LODSettings.new,
-                texture_cache : Hash(String, G::Texture)? = nil) : A::Asset
+                texture_cache : Hash(String, G::Texture)? = nil,
+                texture_cache_lock : Mutex? = nil) : A::Asset
     encoded = source.open { |io| io.getb_to_end }
     asset = Reader.new(encoded, resolve, decoder, morph_weights.try(&.to_a),
       mipmaps: mipmaps, max_texture_size: max_texture_size,
-      texture_cache: texture_cache).load
+      texture_cache: texture_cache, texture_cache_lock: texture_cache_lock).load
     generate_lods ? asset.with_lods(lod_settings) : asset
   rescue error : ArgumentError | JSON::ParseException | TypeCastError | IndexError | KeyError | OverflowError
     raise Error.new("Invalid glTF asset: #{error.message}", cause: error)
@@ -96,7 +97,7 @@ module Garnet::GLTF
 
     def initialize(encoded : Bytes, @resolve : Proc(String, Content::Source)?, @decoder : G::ImageDecoder?,
                    @morph_weights : Array(Float32)?, *, @mipmaps : Bool = true, @max_texture_size : Int32 = 0,
-                   @texture_cache : Hash(String, G::Texture)? = nil)
+                   @texture_cache : Hash(String, G::Texture)? = nil, @texture_cache_lock : Mutex? = nil)
       json = encoded
       if encoded.size >= 4 && encoded[0, 4] == "glTF".to_slice
         json, @binary = split_glb(encoded)

@@ -355,7 +355,15 @@ module Garnet::GLTF
                    "sha256:#{Digest::SHA256.hexdigest(resolved.open(&.getb_to_end))}"
                  end
       key = "#{identity}|#{space || :default}|#{normal_map}|#{@mipmaps}|#{@max_texture_size}"
-      cache[key] ||= yield
+      if lock = @texture_cache_lock
+        if hit = lock.synchronize { cache[key]? }
+          return hit
+        end
+        created = yield
+        lock.synchronize { cache[key] ||= created }
+      else
+        cache[key] ||= yield
+      end
     end
 
     private def animation(entry : JSON::Any, remap : Array(Int32), nodes : Array(A::Node)) : A::Clip
