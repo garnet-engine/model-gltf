@@ -27,7 +27,8 @@ module Garnet::GLTF
     encoded = source.open { |io| io.getb_to_end }
     asset = Reader.new(encoded, resolve, decoder, morph_weights.try(&.to_a),
       mipmaps: mipmaps, max_texture_size: max_texture_size,
-      texture_cache: texture_cache, texture_cache_lock: texture_cache_lock).load
+      texture_cache: texture_cache, texture_cache_lock: texture_cache_lock,
+      file_source: source.as?(Content::FileSource)).load
     generate_lods ? asset.with_lods(lod_settings) : asset
   rescue error : ArgumentError | JSON::ParseException | TypeCastError | IndexError | KeyError | OverflowError
     raise Error.new("Invalid glTF asset: #{error.message}", cause: error)
@@ -88,6 +89,8 @@ module Garnet::GLTF
     private BIN_CHUNK  = 0x004e4942_u32
 
     @binary : Bytes?
+    @bin_file_offset : Int64? = nil
+    @file_source : Content::FileSource? = nil
     @buffers = [] of Bytes
     @textures = {} of Int32 => G::Texture
     @optional_images = {} of Int32 => Content::Source
@@ -97,10 +100,11 @@ module Garnet::GLTF
 
     def initialize(encoded : Bytes, @resolve : Proc(String, Content::Source)?, @decoder : G::ImageDecoder?,
                    @morph_weights : Array(Float32)?, *, @mipmaps : Bool = true, @max_texture_size : Int32 = 0,
-                   @texture_cache : Hash(String, G::Texture)? = nil, @texture_cache_lock : Mutex? = nil)
+                   @texture_cache : Hash(String, G::Texture)? = nil, @texture_cache_lock : Mutex? = nil,
+                   @file_source : Content::FileSource? = nil)
       json = encoded
       if encoded.size >= 4 && encoded[0, 4] == "glTF".to_slice
-        json, @binary = split_glb(encoded)
+        json, @binary, @bin_file_offset = split_glb(encoded)
       end
       @document = JSON.parse(String.new(json))
       raise Error.new("Expected glTF asset version 2.0") unless @document["asset"]["version"].as_s == "2.0"
@@ -157,12 +161,13 @@ module Garnet::GLTF
       A::Asset.new(nodes, skins, clips, warnings: @warnings.to_a)
     end
 
-    private def split_glb(bytes : Bytes) : Tuple(Bytes, Bytes?)
+    private def split_glb(bytes : Bytes) : Tuple(Bytes, Bytes?, Int64?)
       unless bytes.size >= 20 && LE.decode(UInt32, bytes[4, 4]) == 2 && LE.decode(UInt32, bytes[8, 4]) == bytes.size
         raise Error.new("Invalid GLB 2.0 header")
       end
       offset = 12_i64
       json = bin = nil
+      bin_offset : Int64? = nil
       while offset < bytes.size
         raise Error.new("Truncated GLB chunk header") if offset + 8 > bytes.size
         length = LE.decode(UInt32, bytes[offset, 4]).to_i64
@@ -177,10 +182,11 @@ module Garnet::GLTF
         when BIN_CHUNK
           raise Error.new("Duplicate GLB BIN chunk") if bin
           bin = data
+          bin_offset = offset + 8
         end
         offset += 8 + length
       end
-      {json || raise(Error.new("Missing GLB JSON chunk")), bin}
+      {json || raise(Error.new("Missing GLB JSON chunk")), bin, bin_offset}
     end
 
     private def list(name : String) : Array(JSON::Any)

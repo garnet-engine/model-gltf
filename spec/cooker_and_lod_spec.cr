@@ -344,4 +344,28 @@ describe "Garnet::GLTF build-time cooker, LOD loader, and PBR downsampling" do
     n1.resource.object_id.should eq(n2.resource.object_id)
     n1.resource.mipmaps?.should be_true
   end
+
+  it "backs embedded GLB PBR textures with FileSliceSource when loaded from a FileSource" do
+    raw = build_pbr_highpoly_glb
+    decoder = SimplePNGDecoder.new
+    path = File.tempname("garnet-glb-slice", ".glb")
+    begin
+      File.write(path, raw)
+      cache = {} of String => G::Texture
+      loaded = Garnet::GLTF.load(Garnet::Content::FileSource.new(path), decoder: decoder, texture_cache: cache)
+      mat = loaded.nodes[0].primitives[0].material
+      albedo = mat.texture || fail "missing albedo texture"
+      albedo.resource.source.should be_a(Garnet::Content::FileSliceSource)
+      normal = mat.physical.try(&.normal_map).try(&.texture) || fail "missing normal map"
+      normal.resource.source.should be_a(Garnet::Content::FileSliceSource)
+      decoded = albedo.resource.source.as(Garnet::Content::Source).open do |io|
+        (albedo.resource.decoder || fail "missing decoder").decode(io)
+      end
+      decoded.width.should eq(16)
+      decoded.height.should eq(16)
+      decoded.bytes[0].should eq(200_u8)
+    ensure
+      File.delete?(path)
+    end
+  end
 end

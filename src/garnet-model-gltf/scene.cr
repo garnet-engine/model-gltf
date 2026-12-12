@@ -283,10 +283,26 @@ module Garnet::GLTF
             DeferredImage.new(URI.decode(uri.as_s), @resolve)
           end
         else
-          data, _ = view(image["bufferView"])
-          Content::MemorySource.new(data)
+          buffer_view_source(image["bufferView"])
         end
       end
+    end
+
+    # Builds a `Content::Source` for an embedded image `bufferView`. When the
+    # glTF came from a `FileSource` GLB, returns a `FileSliceSource` pointing
+    # straight into the on-disk `.glb` instead of pinning megabytes of encoded
+    # PNG bytes in RAM forever.
+    private def buffer_view_source(ref : JSON::Any) : Content::Source
+      descriptor = list("bufferViews")[count(ref)]
+      buffer_index = count(descriptor["buffer"])
+      offset = descriptor["byteOffset"]?.try { |value| count(value) } || 0
+      length = count(descriptor["byteLength"])
+      buffer = @buffers[buffer_index]
+      raise Error.new("Buffer view exceeds the declared buffer") if offset.to_i64 + length > buffer.size
+      if buffer_index == 0 && (file_src = @file_source) && (bin_off = @bin_file_offset)
+        return Content::FileSliceSource.new(file_src, bin_off + offset.to_i64, length.to_i64)
+      end
+      Content::MemorySource.new(buffer[offset, length])
     end
 
     private def wrap(value) : G::Wrap3D
@@ -335,8 +351,7 @@ module Garnet::GLTF
         source = if uri = image["uri"]?
                    resolve_uri(uri.as_s)
                  else
-                   data, _ = view(image["bufferView"])
-                   Content::MemorySource.new(data)
+                   buffer_view_source(image["bufferView"])
                  end
         cached_texture(source, nil, normal_map: false) do
           effective = texture_decoder(decoder, nil, normal_map: false)
@@ -351,6 +366,8 @@ module Garnet::GLTF
       resolved = source.is_a?(DeferredImage) ? source.resolved_source : source
       identity = if resolved.is_a?(Content::FileSource)
                    "file:#{File.expand_path(resolved.path)}"
+                 elsif resolved.is_a?(Content::FileSliceSource)
+                   "slice:#{resolved.path}@#{resolved.offset}:#{resolved.length}"
                  else
                    "sha256:#{Digest::SHA256.hexdigest(resolved.open(&.getb_to_end))}"
                  end
