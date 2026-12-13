@@ -151,7 +151,7 @@ it "retains optional material factors, UV slots and encoded maps without decodin
       "accessors":[{"bufferView":0,"count":3,"componentType":5126,"type":"VEC3"}],
       "images":[{"uri":"normal.png"}],
       "textures":[{"source":0,"sampler":0}],
-      "samplers":[{"wrapS":33071,"magFilter":9728}],
+      "samplers":[{"wrapS":33071,"magFilter":9728,"minFilter":9987}],
       "materials":[{
         "name":"Painted steel",
         "pbrMetallicRoughness":{"metallicFactor":0.7,"roughnessFactor":0.25},
@@ -179,6 +179,10 @@ it "retains optional material factors, UV slots and encoded maps without decodin
   normal = inputs.normal_texture.not_nil!
   normal.tex_coord.should eq(1)
   normal.sampler.wrap_u.clamp?.should be_true
+  normal.sampler.mag.nearest?.should be_true
+  normal.sampler.min.linear?.should be_true
+  normal.sampler.mip.linear?.should be_true
+  normal.sampler.anisotropy.should eq(8)
   inputs.normal_scale.should be_close(0.8_f32, 0.00001_f32)
   resolved.should be_empty
   normal.source.open { |io| io.read_byte }.should eq(123_u8)
@@ -191,7 +195,9 @@ it "retains optional material factors, UV slots and encoded maps without decodin
   decoder = Garnet::Graphics::RGBA8Decoder.new(Garnet::Graphics::ImageInfo.new(1, 1))
   textured = Garnet::GLTF.load(Garnet::Content::MemorySource.new(compatible.to_slice), resolve: pixels, decoder: decoder)
   material = textured.pose.draws.first.material.physical.not_nil!
-  material.normal_map.not_nil!.texture.resource.info.color_space.linear?.should be_true
+  map = material.normal_map || fail "Expected a normal map"
+  map.texture.resource.info.color_space.linear?.should be_true
+  map.texture.resource.mipmaps?.should be_true
   material.normal_scale.should be_close(0.8_f32, 0.00001_f32)
 end
 
