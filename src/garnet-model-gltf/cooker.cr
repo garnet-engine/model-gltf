@@ -170,16 +170,16 @@ module Garnet::GLTF
     end
 
     private def read_bin_view(bv_idx : Int32) : Bytes?
-      bv = @buffer_views[bv_idx]?.try(&.as_h?) || return nil
-      return nil unless (bv["buffer"]?.try(&.as_i?) || 0) == 0
+      bv = @buffer_views[bv_idx]?.try(&.as_h?) || return
+      return unless (bv["buffer"]?.try(&.as_i?) || 0) == 0
       off = bv["byteOffset"]?.try(&.as_i?) || 0
-      len = bv["byteLength"]?.try(&.as_i?) || return nil
-      return nil if off < 0 || len <= 0 || off + len > @orig_bin.size
+      len = bv["byteLength"]?.try(&.as_i?) || return
+      return if off < 0 || len <= 0 || off + len > @orig_bin.size
       @orig_bin[off, len]
     end
 
     private def decode_data_uri(uri : String) : Bytes?
-      return nil unless uri.starts_with?("data:")
+      return unless uri.starts_with?("data:")
       meta, data = uri.split(',', limit: 2)
       meta.ends_with?(";base64") ? Base64.decode(data) : nil
     end
@@ -187,7 +187,7 @@ module Garnet::GLTF
     private def downscale_image_bytes(decoder : G::ImageDecoder, bytes : Bytes, limit : Int32,
                                       space : G::ColorSpace, is_normal : Bool) : Bytes?
       info = decoder.info(IO::Memory.new(bytes, writeable: false))
-      return nil if info.width <= limit && info.height <= limit
+      return if info.width <= limit && info.height <= limit
       decoded = decoder.decode(IO::Memory.new(bytes, writeable: false))
       typed = G::Image.new(decoded.width, decoded.height, decoded.pixels, decoded.row_stride, space, decoded.alpha_mode)
       G::PNG.encode(typed.downscale(limit, normal_map: is_normal))
@@ -248,15 +248,15 @@ module Garnet::GLTF
     end
 
     private def plan_single_primitive(prim_any : JSON::Any, lod_settings : A::LODSettings) : PlannedPrimitive?
-      prim = prim_any.as_h? || return nil
-      return nil unless (prim["mode"]?.try(&.as_i?) || 4) == 4
-      attrs = prim["attributes"]?.try(&.as_h?) || return nil
-      return nil if attrs.has_key?("JOINTS_0") || attrs.has_key?("WEIGHTS_0") || prim.has_key?("targets")
+      prim = prim_any.as_h? || return
+      return unless (prim["mode"]?.try(&.as_i?) || 4) == 4
+      attrs = prim["attributes"]?.try(&.as_h?) || return
+      return if attrs.has_key?("JOINTS_0") || attrs.has_key?("WEIGHTS_0") || prim.has_key?("targets")
 
-      mesh3d = read_primitive_mesh(attrs, prim["indices"]?) || return nil
+      mesh3d = read_primitive_mesh(attrs, prim["indices"]?) || return
       lod0_override, working_mesh = maybe_cap_lod0(mesh3d)
       extra_lods = maybe_build_extra_lods(prim, working_mesh, lod_settings)
-      return nil if lod0_override.nil? && extra_lods.empty?
+      return if lod0_override.nil? && extra_lods.empty?
 
       @changed = true
       lod0_frac = lod_settings.screen_fraction_for(0, extra_lods.size + 1)
@@ -466,8 +466,8 @@ module Garnet::GLTF
     end
 
     private def read_primitive_mesh(attrs : Hash(String, JSON::Any), indices_ref : JSON::Any?) : G::Mesh3D?
-      pos_ref = attrs["POSITION"]? || return nil
-      positions = read_floats(pos_ref, 3) || return nil
+      pos_ref = attrs["POSITION"]? || return
+      positions = read_floats(pos_ref, 3) || return
       normals = attrs["NORMAL"]?.try { |ref| read_floats(ref, 3) }
       uv = attrs["TEXCOORD_0"]?.try { |ref| read_floats(ref, 2) }
       extra_uvs = [] of G::Stream(Float32)
@@ -483,11 +483,11 @@ module Garnet::GLTF
       colors = attrs["COLOR_0"]?.try { |ref| read_colors(ref) }
       tangents = attrs["TANGENT"]?.try { |ref| read_floats(ref, 4) }
       indices = if ref = indices_ref
-                  read_uints(ref) || return nil
+                  read_uints(ref) || return
                 else
                   Array(UInt32).new(positions.size // 3, &.to_u32)
                 end
-      return nil if indices.size < 3 || indices.size % 3 != 0
+      return if indices.size < 3 || indices.size % 3 != 0
 
       G::Mesh3D.new(
         G::Stream(Float32).new(positions),
@@ -505,24 +505,24 @@ module Garnet::GLTF
     private record AccessorSlice, base : Int32, stride : Int32, count : Int32, comp : Int32, comp_size : Int32
 
     private def resolve_accessor(ref : JSON::Any, arity : Int32, allowed_comps : Tuple) : AccessorSlice?
-      acc, bv = resolve_accessor_view(ref) || return nil
+      acc, bv = resolve_accessor_view(ref) || return
       comp = acc["componentType"].as_i
-      return nil unless allowed_comps.includes?(comp)
-      comp_size = component_byte_size(comp) || return nil
+      return unless allowed_comps.includes?(comp)
+      comp_size = component_byte_size(comp) || return
       elem_size = arity * comp_size
       count = acc["count"].as_i
       base = (bv["byteOffset"]?.try(&.as_i?) || 0) + (acc["byteOffset"]?.try(&.as_i?) || 0)
       stride = bv["byteStride"]?.try(&.as_i?) || elem_size
-      return nil if base < 0 || base + (count - 1) * stride + elem_size > @orig_bin.size
+      return if base < 0 || base + (count - 1) * stride + elem_size > @orig_bin.size
       AccessorSlice.new(base, stride, count, comp, comp_size)
     end
 
     private def resolve_accessor_view(ref : JSON::Any) : Tuple(Hash(String, JSON::Any), Hash(String, JSON::Any))?
-      acc = @accessors[ref.as_i]?.try(&.as_h?) || return nil
-      return nil if acc.has_key?("sparse")
-      bv_idx = acc["bufferView"]?.try(&.as_i?) || return nil
-      bv = @buffer_views[bv_idx]?.try(&.as_h?) || return nil
-      return nil unless (bv["buffer"]?.try(&.as_i?) || 0) == 0
+      acc = @accessors[ref.as_i]?.try(&.as_h?) || return
+      return if acc.has_key?("sparse")
+      bv_idx = acc["bufferView"]?.try(&.as_i?) || return
+      bv = @buffer_views[bv_idx]?.try(&.as_h?) || return
+      return unless (bv["buffer"]?.try(&.as_i?) || 0) == 0
       {acc, bv}
     end
 
@@ -531,7 +531,6 @@ module Garnet::GLTF
       when 5120, 5121 then 1
       when 5122, 5123 then 2
       when 5125, 5126 then 4
-      else                 nil
       end
     end
 
@@ -546,7 +545,7 @@ module Garnet::GLTF
     end
 
     private def read_floats(ref : JSON::Any, arity : Int32) : Array(Float32)?
-      slice = resolve_accessor(ref, arity, {5120, 5121, 5122, 5123, 5126}) || return nil
+      slice = resolve_accessor(ref, arity, {5120, 5121, 5122, 5123, 5126}) || return
       result = Array(Float32).new(slice.count * arity)
       slice.count.times do |i|
         at = slice.base + i * slice.stride
@@ -558,19 +557,17 @@ module Garnet::GLTF
     end
 
     private def read_colors(ref : JSON::Any) : Array(Float32)?
-      acc = @accessors[ref.as_i]?.try(&.as_h?) || return nil
+      acc = @accessors[ref.as_i]?.try(&.as_h?) || return
       case acc["type"].as_s
       when "VEC4" then read_floats(ref, 4)
       when "VEC3"
-        vals = read_floats(ref, 3) || return nil
+        vals = read_floats(ref, 3) || return
         Array(Float32).new(vals.size // 3 * 4) { |i| i % 4 == 3 ? 1_f32 : vals[i // 4 * 3 + i % 4] }
-      else
-        nil
       end
     end
 
     private def read_uints(ref : JSON::Any) : Array(UInt32)?
-      slice = resolve_accessor(ref, 1, {5121, 5123, 5125}) || return nil
+      slice = resolve_accessor(ref, 1, {5121, 5123, 5125}) || return
       Array(UInt32).new(slice.count) do |i|
         bytes = @orig_bin[slice.base + i * slice.stride, slice.comp_size]
         case slice.comp
