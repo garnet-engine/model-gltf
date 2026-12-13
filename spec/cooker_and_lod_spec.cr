@@ -293,12 +293,14 @@ describe "Garnet::GLTF build-time cooker, LOD loader, and PBR downsampling" do
     keys.should contain("mipmaps")
     keys.should contain("preserve_uv_seams")
 
-    validated = importer.validate_settings(JSON.parse(%({
+    validated = importer.validate_settings(JSON.parse(<<-SETTINGS))
+      {
       "max_texture_size": 2048,
       "platforms": {
         "ios": {"max_texture_size": 1024, "max_triangles": 4000}
       }
-    })))
+      }
+      SETTINGS
     ios = Garnet::Content::Importer.resolve_settings(validated, ["ios"])
     ios["max_texture_size"].as_i.should eq(1024)
     ios["max_triangles"].as_i.should eq(4000)
@@ -343,6 +345,27 @@ describe "Garnet::GLTF build-time cooker, LOD loader, and PBR downsampling" do
     n2 = m2.physical.try(&.normal_map).try(&.texture) || fail "missing second normal map"
     n1.resource.object_id.should eq(n2.resource.object_id)
     n1.resource.mipmaps?.should be_true
+  end
+
+  it "resolves cooked images for embedded colour and physical maps only on a cache miss" do
+    source = Garnet::Content::MemorySource.new(build_pbr_highpoly_glb)
+    image = G::Image.new(4, 4, Bytes.new(4 * 4 * 4, 180_u8))
+    cooked = Garnet::Content::MemorySource.new(G::PNG.encode(image))
+    hits = 0
+    resolver = ->(_original : Garnet::Content::Source) : Garnet::Content::Source {
+      hits += 1
+      cooked
+    }
+    cache = {} of String => G::Texture
+    2.times do
+      asset = Garnet::GLTF.load(source, decoder: SimplePNGDecoder.new, texture_cache: cache, texture_source: resolver)
+      material = asset.nodes.first.primitives.first.material
+      material.texture.try(&.resource.info.width).should eq(4)
+      normal = material.physical.try(&.normal_map).try(&.texture) || fail "missing normal map"
+      normal.resource.info.width.should eq(4)
+      normal.resource.info.color_space.linear?.should be_true
+    end
+    hits.should eq(cache.size)
   end
 
   it "backs embedded GLB PBR textures with FileSliceSource when loaded from a FileSource" do

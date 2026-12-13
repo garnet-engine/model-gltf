@@ -65,3 +65,10 @@ Source `.glb` files stay untouched on disk at full fidelity. `GLTF::IMPORTER` (`
 | `preserve_uv_seams` | `true` | Keeps UV chart boundaries watertight during QEM decimation |
 
 `GLTF.load` reads pre-cooked `garnet_lods` automatically with zero runtime decimation cost, and also accepts `mipmaps:`, `max_texture_size:`, `generate_lods:`, and `lod_settings:` for non-destructive on-demand optimization at runtime.
+
+Use the optional `texture_source:` callback to feed the decoder a precomputed
+image, such as a KTX2 entry in a Garnet asset pack. It accepts the original
+`Garnet::Content::Source` for an embedded or external image and returns a
+replacement source, or the original source for a fallback. The loader still
+applies glTF colour spaces and texture limits. Texture cache hits skip the
+callback. Keep the cache scoped to one resolver and one target format.

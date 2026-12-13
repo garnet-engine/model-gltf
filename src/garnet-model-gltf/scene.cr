@@ -237,7 +237,7 @@ module Garnet::GLTF
       end
       texture = @material_maps[{input.source, space, normal_map}] ||= cached_texture(input.source, space, normal_map: normal_map) do
         effective = texture_decoder(decoder, space, normal_map: normal_map)
-        G::Texture.load(input.source, effective, mipmaps: @mipmaps)
+        G::Texture.load(texture_source(input.source), effective, mipmaps: @mipmaps)
       end
       # A lightmap-style occlusion texture on texCoord 1 samples UV set 1.
       G::MaterialMap3D.new(texture, input.sampler, uv_set: input.tex_coord)
@@ -355,9 +355,13 @@ module Garnet::GLTF
                  end
         cached_texture(source, nil, normal_map: false) do
           effective = texture_decoder(decoder, nil, normal_map: false)
-          G::Texture.load(source, effective, mipmaps: @mipmaps)
+          G::Texture.load(texture_source(source), effective, mipmaps: @mipmaps)
         end
       end
+    end
+
+    private def texture_source(source : Content::Source) : Content::Source
+      @texture_source.try(&.call(source)) || source
     end
 
     private def cached_texture(source : Content::Source, space : G::ColorSpace?, *, normal_map : Bool, & : -> G::Texture) : G::Texture
