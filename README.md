@@ -72,3 +72,11 @@ image, such as a KTX2 entry in a Garnet asset pack. It accepts the original
 replacement source, or the original source for a fallback. The loader still
 applies glTF colour spaces and texture limits. Texture cache hits skip the
 callback. Keep the cache scoped to one resolver and one target format.
+
+For a player package, `GLTF::Cooker.relink_images(glb_bytes, uris)` accepts
+a hash of image indices to new URIs. Pass the resulting GLB to `GLTF.load`
+with a `resolve:` callback that looks up those names in the package. The
+cooker preserves the original mesh and material bindings. It can trim
+unreferenced images at the end of the binary buffer without changing
+indices. A cached texture from a `PakSource` uses the archive index's
+digest, so loading another copy of the same asset skips the image read.

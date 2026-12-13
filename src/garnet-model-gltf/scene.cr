@@ -372,8 +372,12 @@ module Garnet::GLTF
                    "file:#{File.expand_path(resolved.path)}"
                  elsif resolved.is_a?(Content::FileSliceSource)
                    "slice:#{resolved.path}@#{resolved.offset}:#{resolved.length}"
+                 elsif resolved.is_a?(Content::PakSource)
+                   # The archive already records the digest of each decoded
+                   # entry. Cache hits must not read a large texture again.
+                   "sha256:#{resolved.entry.sha256}"
                  else
-                   "sha256:#{Digest::SHA256.hexdigest(resolved.open(&.getb_to_end))}"
+                   "sha256:#{resolved.open { |io| Digest::SHA256.hexdigest(io) }}"
                  end
       key = "#{identity}|#{space || :default}|#{normal_map}|#{@mipmaps}|#{@max_texture_size}"
       if lock = @texture_cache_lock

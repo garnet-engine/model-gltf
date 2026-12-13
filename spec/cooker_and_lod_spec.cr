@@ -347,6 +347,39 @@ describe "Garnet::GLTF build-time cooker, LOD loader, and PBR downsampling" do
     n1.resource.mipmaps?.should be_true
   end
 
+  it "relinks embedded maps to a shared archive while preserving mesh and material bindings" do
+    raw = build_pbr_highpoly_glb
+    uris = (0...4).to_h { |i| {i, "map-#{i}.png"} }
+    packed = Garnet::GLTF::Cooker.relink_images(raw, uris)
+    packed.size.should be < raw.size
+    image = G::PNG.encode(G::Image.new(4, 4, Bytes.new(64, 180_u8)))
+    temp = File.tempname("maps", ".pak")
+    Garnet::Content::Pak::Writer.open(temp) do |writer|
+      uris.each_value { |uri| writer.add(uri, image) }
+    end
+    Garnet::Content::Pak.open(temp) do |pak|
+      maps = uris.values.to_h { |uri| {uri, pak.source(uri)} }
+      resolve = ->(uri : String) { maps[uri].as(Garnet::Content::Source) }
+      cache = {} of String => G::Texture
+      asset = Garnet::GLTF.load(Garnet::Content::MemorySource.new(packed),
+        decoder: SimplePNGDecoder.new, resolve: resolve, texture_cache: cache)
+      original = Garnet::GLTF.load(Garnet::Content::MemorySource.new(raw), decoder: SimplePNGDecoder.new)
+      primitive = asset.nodes.first.primitives.first
+      primitive.mesh.positions.to_a.should eq(original.nodes.first.primitives.first.mesh.positions.to_a)
+      primitive.material.texture.try(&.resource.info.width).should eq(4)
+      primitive.material.physical.try(&.normal_map).try(&.texture.resource.info.width).should eq(4)
+      # A cache hit needs just the index, even after file access stops.
+      pak.close
+      again = Garnet::GLTF.load(Garnet::Content::MemorySource.new(packed),
+        decoder: SimplePNGDecoder.new, resolve: resolve, texture_cache: cache)
+      before = primitive.material.texture || fail "missing albedo"
+      again.nodes.first.primitives.first.material.texture.try(&.resource).should be(before.resource)
+    end
+    expect_raises(Garnet::GLTF::Error, /image index/) { Garnet::GLTF::Cooker.relink_images(raw, {-1 => "map.png"}) }
+  ensure
+    File.delete?(temp) if temp
+  end
+
   it "resolves cooked images for embedded colour and physical maps only on a cache miss" do
     source = Garnet::Content::MemorySource.new(build_pbr_highpoly_glb)
     image = G::Image.new(4, 4, Bytes.new(4 * 4 * 4, 180_u8))
