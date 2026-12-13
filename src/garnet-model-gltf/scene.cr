@@ -76,15 +76,6 @@ module Garnet::GLTF
         mode = primitive["mode"]?.try(&.as_i) || 4
         raise Error.new("Only glTF triangle primitives are supported") unless mode == 4
         attrs = primitive["attributes"]
-        positions = floats(attrs["POSITION"], 3)
-        normals = attrs["NORMAL"]?.try { |ref| floats(ref, 3) }
-        uv = attrs["TEXCOORD_0"]?.try { |ref| floats(ref, 2) }
-        extra_uvs = extra_uv_sets(attrs)
-        indices = if accessor = primitive["indices"]?
-                    uints(accessor, 1)
-                  else
-                    Array(UInt32).new(positions.size // 3) { |i| i.to_u32 }
-                  end
         joints = attrs["JOINTS_0"]?
         weights = attrs["WEIGHTS_0"]?
         if joints.nil? != weights.nil?
@@ -93,19 +84,14 @@ module Garnet::GLTF
         binding = A::Weights.new(uints(joints, 4), floats(weights, 4)) if joints && weights
         @warnings.add("Extra joint weights past WEIGHTS_0 are outside the material profile") if attrs["WEIGHTS_1"]?
         @warnings.add("Vertex colour sets past COLOR_0 are skipped") if attrs["COLOR_1"]?
-        colors = attrs["COLOR_0"]?.try { |ref| vertex_colors(ref) }
-        tangents = attrs["TANGENT"]?.try { |ref| floats(ref, 4) }
-        geometry = G::Mesh3D.new(G::Stream(Float32).new(positions), G::Stream(UInt32).new(indices),
-          uvs: uv.try { |values| G::Stream(Float32).new(values) }, normals: normals.try { |values| G::Stream(Float32).new(values) },
-          colors: colors.try { |values| G::Stream(Float32).new(values) }, extra_uvs: extra_uvs,
-          tangents: tangents.try { |values| G::Stream(Float32).new(values) })
+        geometry = build_mesh_geometry(attrs, primitive["indices"]?)
         style, surface_inputs = if reference = primitive["material"]?
                                   id = count(reference)
                                   @materials[id] ||= material(list("materials")[id])
                                 else
                                   {G::Material3D.new(double_sided: false, physical: G::PhysicalMaterial3D.new(metallic: 1_f32, roughness: 1_f32)), nil}
                                 end
-        raise Error.new("Textured glTF primitive requires TEXCOORD_0") if (style.texture || style.physical_maps.any?) && !uv
+        raise Error.new("Textured glTF primitive requires TEXCOORD_0") if (style.texture || style.physical_maps.any? { |map| !map.nil? }) && !attrs["TEXCOORD_0"]?
         morph = primitive["targets"]?.try do |targets|
           deltas = targets.as_a.map do |target|
             @warnings.add("Morph tangents are outside the material profile") if target["TANGENT"]?
@@ -115,8 +101,47 @@ module Garnet::GLTF
           end
           A::MorphSet.new(geometry, deltas, @morph_weights || instance_weights || authored || [] of Float32)
         end
-        A::Primitive.new(morph.try(&.default_mesh) || geometry, style, name, binding, morph, surface_inputs)
+        base_mesh = morph.try(&.default_mesh) || geometry
+        lods = read_cooked_lods(primitive, base_mesh)
+        A::Primitive.new(base_mesh, style, name, binding, morph, surface_inputs, lods)
       end
+    end
+
+    private def build_mesh_geometry(attrs : JSON::Any, indices_ref : JSON::Any?) : G::Mesh3D
+      positions = floats(attrs["POSITION"], 3)
+      normals = attrs["NORMAL"]?.try { |ref| floats(ref, 3) }
+      uv = attrs["TEXCOORD_0"]?.try { |ref| floats(ref, 2) }
+      extra_uvs = extra_uv_sets(attrs)
+      indices = if accessor = indices_ref
+                  uints(accessor, 1)
+                else
+                  Array(UInt32).new(positions.size // 3) { |i| i.to_u32 }
+                end
+      colors = attrs["COLOR_0"]?.try { |ref| vertex_colors(ref) }
+      tangents = attrs["TANGENT"]?.try { |ref| floats(ref, 4) }
+      G::Mesh3D.new(G::Stream(Float32).new(positions), G::Stream(UInt32).new(indices),
+        uvs: uv.try { |values| G::Stream(Float32).new(values) }, normals: normals.try { |values| G::Stream(Float32).new(values) },
+        colors: colors.try { |values| G::Stream(Float32).new(values) }, extra_uvs: extra_uvs,
+        tangents: tangents.try { |values| G::Stream(Float32).new(values) })
+    end
+
+    private def read_cooked_lods(primitive : JSON::Any, base_mesh : G::Mesh3D) : Array(A::LODLevel)
+      extras = primitive["extras"]?.try(&.as_h?) || return [] of A::LODLevel
+      entries = extras["garnet_lods"]?.try(&.as_a?) || return [] of A::LODLevel
+      return [] of A::LODLevel if entries.empty?
+
+      lod0_frac = extras["garnet_lod0_screen_fraction"]?.try(&.as_f?.try(&.to_f32)) || 0.35_f32
+      levels = [A::LODLevel.new(base_mesh, lod0_frac, 0_f32, 1_f32)]
+      entries.each do |entry|
+        obj = entry.as_h? || next
+        attrs = obj["attributes"]? || next
+        lod_mesh = build_mesh_geometry(attrs, obj["indices"]?)
+        min_frac = obj["min_screen_fraction"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f) }.try(&.to_f32) || 0_f32
+        err = obj["error"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f) }.try(&.to_f32) || 0_f32
+        ratio = obj["ratio"]?.try { |v| v.as_f? || v.as_i64?.try(&.to_f) }.try(&.to_f32) || 0.5_f32
+        levels << A::LODLevel.new(lod_mesh, min_frac, err, ratio)
+      end
+      levels.size > 1 ? levels : [] of A::LODLevel
     end
 
     # Reads TEXCOORD_1 onward into `Mesh3D#extra_uvs`, up to
@@ -166,7 +191,7 @@ module Garnet::GLTF
           raise Error.new("Only untransformed base textures on TEXCOORD_0 to TEXCOORD_#{G::Mesh3D::MAX_UV_SETS - 1} are supported")
         end
         resource = list("textures")[count(descriptor["index"])]
-        sampler = resource["sampler"]?.try { |ref| filtering(list("samplers")[count(ref)]) } || G::Sampler3D.new(wrap_u: :repeat, wrap_v: :repeat)
+        sampler = resource["sampler"]?.try { |ref| filtering(list("samplers")[count(ref)]) } || default_sampler
         texture = load_texture(count(resource["source"]))
       end
       mode = case entry["alphaMode"]?.try(&.as_s) || "OPAQUE"
@@ -194,7 +219,7 @@ module Garnet::GLTF
       physical = G::PhysicalMaterial3D.new(metallic: extras.metallic, roughness: extras.roughness,
         emission: Garnet::Color.new(emission_color.red * strength, emission_color.green * strength, emission_color.blue * strength, 1_f32),
         metallic_roughness_map: material_map(extras.metallic_roughness_texture, G::ColorSpace::Linear),
-        normal_map: material_map(extras.normal_texture, G::ColorSpace::Linear),
+        normal_map: material_map(extras.normal_texture, G::ColorSpace::Linear, normal_map: true),
         occlusion_map: material_map(extras.occlusion_texture, G::ColorSpace::Linear),
         emissive_map: material_map(extras.emissive_texture, G::ColorSpace::SRGB),
         normal_scale: extras.normal_scale, occlusion_strength: extras.occlusion_strength)
@@ -204,15 +229,28 @@ module Garnet::GLTF
       {style, extras}
     end
 
-    private def material_map(input : A::TextureInput?, space : G::ColorSpace) : G::MaterialMap3D?
+    private def material_map(input : A::TextureInput?, space : G::ColorSpace, *, normal_map : Bool = false) : G::MaterialMap3D?
       return unless input && (decoder = @decoder)
       unless input.tex_coord < G::Mesh3D::MAX_UV_SETS && input.offset == {0_f32, 0_f32} && input.scale == {1_f32, 1_f32} && input.rotation == 0
         @warnings.add("Built-in physical maps require untransformed TEXCOORD_0 to TEXCOORD_#{G::Mesh3D::MAX_UV_SETS - 1}")
         return
       end
-      texture = @material_maps[{input.source, space}] ||= G::Texture.load(input.source, MapImageDecoder.new(decoder, space))
+      texture = @material_maps[{input.source, space, normal_map}] ||= cached_texture(input.source, space, normal_map: normal_map) do
+        effective = texture_decoder(decoder, space, normal_map: normal_map)
+        G::Texture.load(texture_source(input.source), effective, mipmaps: @mipmaps)
+      end
       # A lightmap-style occlusion texture on texCoord 1 samples UV set 1.
       G::MaterialMap3D.new(texture, input.sampler, uv_set: input.tex_coord)
+    end
+
+    private def texture_decoder(decoder : G::ImageDecoder, space : G::ColorSpace?, *, normal_map : Bool = false) : G::ImageDecoder
+      if @max_texture_size > 0
+        G::DownscalingImageDecoder.new(decoder, @max_texture_size, color_space: space, normal_map: normal_map)
+      elsif space
+        MapImageDecoder.new(decoder, space)
+      else
+        decoder
+      end
     end
 
     private def material_number(value : JSON::Any?, range : Range(Float32, Float32)? = nil) : Float32
@@ -224,8 +262,7 @@ module Garnet::GLTF
     private def texture_input(descriptor : JSON::Any?) : A::TextureInput?
       return unless descriptor
       texture = list("textures")[count(descriptor["index"])]
-      sampler = texture["sampler"]?.try { |ref| filtering(list("samplers")[count(ref)]) } ||
-                G::Sampler3D.new(wrap_u: :repeat, wrap_v: :repeat)
+      sampler = texture["sampler"]?.try { |ref| filtering(list("samplers")[count(ref)]) } || default_sampler
       transform = descriptor["extensions"]?.try(&.["KHR_texture_transform"]?)
       coord = transform.try(&.["texCoord"]?) || descriptor["texCoord"]?
       offset = transform.try(&.["offset"]?).try { |value| components(value, 2) } || [0_f32, 0_f32]
@@ -246,10 +283,26 @@ module Garnet::GLTF
             DeferredImage.new(URI.decode(uri.as_s), @resolve)
           end
         else
-          data, _ = view(image["bufferView"])
-          Content::MemorySource.new(data)
+          buffer_view_source(image["bufferView"])
         end
       end
+    end
+
+    # Builds a `Content::Source` for an embedded image `bufferView`. When the
+    # glTF came from a `FileSource` GLB, returns a `FileSliceSource` pointing
+    # straight into the on-disk `.glb` instead of pinning megabytes of encoded
+    # PNG bytes in RAM forever.
+    private def buffer_view_source(ref : JSON::Any) : Content::Source
+      descriptor = list("bufferViews")[count(ref)]
+      buffer_index = count(descriptor["buffer"])
+      offset = descriptor["byteOffset"]?.try { |value| count(value) } || 0
+      length = count(descriptor["byteLength"])
+      buffer = @buffers[buffer_index]
+      raise Error.new("Buffer view exceeds the declared buffer") if offset.to_i64 + length > buffer.size
+      if buffer_index == 0 && (file_src = @file_source) && (bin_off = @bin_file_offset)
+        return Content::FileSliceSource.new(file_src, bin_off + offset.to_i64, length.to_i64)
+      end
+      Content::MemorySource.new(buffer[offset, length])
     end
 
     private def wrap(value) : G::Wrap3D
@@ -261,9 +314,34 @@ module Garnet::GLTF
       end
     end
 
+    private def default_sampler : G::Sampler3D
+      if @mipmaps
+        G::Sampler3D.trilinear(G::Wrap3D::Repeat, G::Wrap3D::Repeat, anisotropy: 8)
+      else
+        G::Sampler3D.new(wrap_u: :repeat, wrap_v: :repeat)
+      end
+    end
+
     private def filtering(entry : JSON::Any) : G::Sampler3D
-      filter = entry["magFilter"]?.try(&.as_i) == 9728 ? G::Filter::Nearest : G::Filter::Linear
-      G::Sampler3D.new(filter, wrap(entry["wrapS"]?), wrap(entry["wrapT"]?))
+      mag = entry["magFilter"]?.try(&.as_i) == 9728 ? G::Filter::Nearest : G::Filter::Linear
+      min_code = entry["minFilter"]?.try(&.as_i)
+      min, mip = case min_code
+                 when 9728 then {G::Filter::Nearest, G::MipFilter::None}
+                 when 9729 then {G::Filter::Linear, G::MipFilter::None}
+                 when 9984 then {G::Filter::Nearest, G::MipFilter::Nearest}
+                 when 9985 then {G::Filter::Linear, G::MipFilter::Nearest}
+                 when 9986 then {G::Filter::Nearest, G::MipFilter::Linear}
+                 when 9987 then {G::Filter::Linear, G::MipFilter::Linear}
+                 else
+                   if @mipmaps && mag.linear?
+                     {G::Filter::Linear, G::MipFilter::Linear}
+                   else
+                     {mag, G::MipFilter::None}
+                   end
+                 end
+      mip = G::MipFilter::None unless @mipmaps
+      aniso = (!mip.none? && min.linear?) ? 8 : 1
+      G::Sampler3D.new(mag, wrap(entry["wrapS"]?), wrap(entry["wrapT"]?), min: min, mag: mag, mip: mip, anisotropy: aniso)
     end
 
     private def load_texture(index : Int32) : G::Texture
@@ -273,10 +351,43 @@ module Garnet::GLTF
         source = if uri = image["uri"]?
                    resolve_uri(uri.as_s)
                  else
-                   data, _ = view(image["bufferView"])
-                   Content::MemorySource.new(data)
+                   buffer_view_source(image["bufferView"])
                  end
-        G::Texture.load(source, decoder)
+        cached_texture(source, nil, normal_map: false) do
+          effective = texture_decoder(decoder, nil, normal_map: false)
+          G::Texture.load(texture_source(source), effective, mipmaps: @mipmaps)
+        end
+      end
+    end
+
+    private def texture_source(source : Content::Source) : Content::Source
+      @texture_source.try(&.call(source)) || source
+    end
+
+    private def cached_texture(source : Content::Source, space : G::ColorSpace?, *, normal_map : Bool, & : -> G::Texture) : G::Texture
+      cache = @texture_cache
+      return yield unless cache
+      resolved = source.is_a?(DeferredImage) ? source.resolved_source : source
+      identity = if resolved.is_a?(Content::FileSource)
+                   "file:#{File.expand_path(resolved.path)}"
+                 elsif resolved.is_a?(Content::FileSliceSource)
+                   "slice:#{resolved.path}@#{resolved.offset}:#{resolved.length}"
+                 elsif resolved.is_a?(Content::PakSource)
+                   # The archive already records the digest of each decoded
+                   # entry. Cache hits must not read a large texture again.
+                   "sha256:#{resolved.entry.sha256}"
+                 else
+                   "sha256:#{resolved.open { |io| Digest::SHA256.hexdigest(io) }}"
+                 end
+      key = "#{identity}|#{space || :default}|#{normal_map}|#{@mipmaps}|#{@max_texture_size}"
+      if lock = @texture_cache_lock
+        if hit = lock.synchronize { cache[key]? }
+          return hit
+        end
+        created = yield
+        lock.synchronize { cache[key] ||= created }
+      else
+        cache[key] ||= yield
       end
     end
 

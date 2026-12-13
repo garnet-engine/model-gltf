@@ -62,6 +62,9 @@ module Garnet::GLTF
         if colors = mesh.colors
           attrs["COLOR_0"] = JSON::Any.new(append_vec4_accessor(colors.to_a).to_i64)
         end
+        if tangents = mesh.tangents
+          attrs["TANGENT"] = JSON::Any.new(append_vec4_accessor(tangents.to_a).to_i64)
+        end
 
         mat_idx = append_material(draw.material)
         mesh_idx = @meshes.size
@@ -270,6 +273,21 @@ module Garnet::GLTF
     end
 
     private def append_material(mat : G::Material3D) : Int32
+      pbr = build_pbr_block(mat)
+      obj = {
+        "pbrMetallicRoughness" => JSON::Any.new(pbr),
+        "doubleSided"          => JSON::Any.new(mat.double_sided?),
+      }
+      if phys = mat.physical
+        append_physical_maps(obj, phys)
+      end
+      append_alpha_mode(obj, mat)
+      idx = @materials.size
+      @materials << JSON::Any.new(obj)
+      idx
+    end
+
+    private def build_pbr_block(mat : G::Material3D) : Hash(String, JSON::Any)
       pbr = {
         "baseColorFactor" => JSON::Any.new([
           JSON::Any.new(mat.tint.red.to_f64),
@@ -281,29 +299,53 @@ module Garnet::GLTF
         "roughnessFactor" => JSON::Any.new((mat.physical.try(&.roughness) || 0.72_f32).to_f64),
       }
       if tex_idx = texture_index_for(mat.texture, mat.sampler)
-        pbr["baseColorTexture"] = JSON::Any.new({"index" => JSON::Any.new(tex_idx.to_i64)})
+        pbr["baseColorTexture"] = texture_ref_json(tex_idx, mat.uv_set)
       end
-      obj = {
-        "pbrMetallicRoughness" => JSON::Any.new(pbr),
-        "doubleSided"          => JSON::Any.new(mat.double_sided?),
-      }
-      if phys = mat.physical
-        if phys.emission.red > 0 || phys.emission.green > 0 || phys.emission.blue > 0
-          obj["emissiveFactor"] = JSON::Any.new([
-            JSON::Any.new(phys.emission.red.clamp(0_f32, 1_f32).to_f64),
-            JSON::Any.new(phys.emission.green.clamp(0_f32, 1_f32).to_f64),
-            JSON::Any.new(phys.emission.blue.clamp(0_f32, 1_f32).to_f64),
-          ])
-        end
-        if norm = phys.normal_map
-          if norm_idx = texture_index_for(norm.texture, norm.sampler)
-            obj["normalTexture"] = JSON::Any.new({
-              "index" => JSON::Any.new(norm_idx.to_i64),
-              "scale" => JSON::Any.new(phys.normal_scale.to_f64),
-            })
-          end
+      if (phys = mat.physical) && (mr = phys.metallic_roughness_map)
+        if mr_idx = texture_index_for(mr.texture, mr.sampler)
+          pbr["metallicRoughnessTexture"] = texture_ref_json(mr_idx, mr.uv_set)
         end
       end
+      pbr
+    end
+
+    private def append_physical_maps(obj : Hash(String, JSON::Any), phys : G::PhysicalMaterial3D) : Nil
+      append_emission(obj, phys.emission)
+      if (norm = phys.normal_map) && (norm_idx = texture_index_for(norm.texture, norm.sampler))
+        norm_obj = {"index" => JSON::Any.new(norm_idx.to_i64), "scale" => JSON::Any.new(phys.normal_scale.to_f64)}
+        norm_obj["texCoord"] = JSON::Any.new(norm.uv_set.to_i64) if norm.uv_set > 0
+        obj["normalTexture"] = JSON::Any.new(norm_obj)
+      end
+      if (occ = phys.occlusion_map) && (occ_idx = texture_index_for(occ.texture, occ.sampler))
+        occ_obj = {"index" => JSON::Any.new(occ_idx.to_i64), "strength" => JSON::Any.new(phys.occlusion_strength.to_f64)}
+        occ_obj["texCoord"] = JSON::Any.new(occ.uv_set.to_i64) if occ.uv_set > 0
+        obj["occlusionTexture"] = JSON::Any.new(occ_obj)
+      end
+      if (emiss = phys.emissive_map) && (emiss_idx = texture_index_for(emiss.texture, emiss.sampler))
+        obj["emissiveTexture"] = texture_ref_json(emiss_idx, emiss.uv_set)
+      end
+    end
+
+    private def append_emission(obj : Hash(String, JSON::Any), emission : Garnet::Color) : Nil
+      er, eg, eb = emission.red, emission.green, emission.blue
+      max_e = {er, eg, eb}.max
+      return unless max_e > 0_f32
+      scale_e = max_e > 1_f32 ? 1_f32 / max_e : 1_f32
+      obj["emissiveFactor"] = JSON::Any.new([
+        JSON::Any.new((er * scale_e).clamp(0_f32, 1_f32).to_f64),
+        JSON::Any.new((eg * scale_e).clamp(0_f32, 1_f32).to_f64),
+        JSON::Any.new((eb * scale_e).clamp(0_f32, 1_f32).to_f64),
+      ])
+      if max_e > 1_f32
+        obj["extensions"] = JSON::Any.new({
+          "KHR_materials_emissive_strength" => JSON::Any.new({
+            "emissiveStrength" => JSON::Any.new(max_e.to_f64),
+          }),
+        })
+      end
+    end
+
+    private def append_alpha_mode(obj : Hash(String, JSON::Any), mat : G::Material3D) : Nil
       case mat.alpha
       when .cutout?
         obj["alphaMode"] = JSON::Any.new("MASK")
@@ -312,9 +354,12 @@ module Garnet::GLTF
         obj["alphaMode"] = JSON::Any.new("BLEND")
       else
       end
-      idx = @materials.size
-      @materials << JSON::Any.new(obj)
-      idx
+    end
+
+    private def texture_ref_json(index : Int32, uv_set : Int32) : JSON::Any
+      ref = {"index" => JSON::Any.new(index.to_i64)}
+      ref["texCoord"] = JSON::Any.new(uv_set.to_i64) if uv_set > 0
+      JSON::Any.new(ref)
     end
   end
 end

@@ -11,10 +11,28 @@ module Garnet::GLTF
   #
   # Supply *resolve* for external dependencies and *decoder* for encoded image
   # data. Unsupported required extensions raise `Error`.
+  #
+  # *mipmaps* enables GPU/CPU mipmap chains on decoded PBR textures (default
+  # `true`). *max_texture_size* (`> 0`) downscales textures on demand during
+  # decode without modifying files on disk (normal maps are re-normalized).
+  # *generate_lods* automatically generates UV-seam-safe QEM LOD chains for
+  # static primitives that do not already carry pre-cooked `garnet_lods`.
+  # *texture_source* substitutes a cooked source for an embedded or external
+  # image before the decoder sees it. Use a separate cache for each resolver.
   def self.load(source : Content::Source, *, resolve : Proc(String, Content::Source)? = nil,
-                decoder : G::ImageDecoder? = nil, morph_weights : Indexable(Float32)? = nil) : A::Asset
+                decoder : G::ImageDecoder? = nil, morph_weights : Indexable(Float32)? = nil,
+                mipmaps : Bool = true, max_texture_size : Int32 = 0,
+                generate_lods : Bool = false,
+                lod_settings : A::LODSettings = A::LODSettings.new,
+                texture_cache : Hash(String, G::Texture)? = nil,
+                texture_cache_lock : Mutex? = nil,
+                texture_source : Proc(Content::Source, Content::Source)? = nil) : A::Asset
     encoded = source.open { |io| io.getb_to_end }
-    Reader.new(encoded, resolve, decoder, morph_weights.try(&.to_a)).load
+    asset = Reader.new(encoded, resolve, decoder, morph_weights.try(&.to_a),
+      mipmaps: mipmaps, max_texture_size: max_texture_size,
+      texture_cache: texture_cache, texture_cache_lock: texture_cache_lock,
+      file_source: source.as?(Content::FileSource), texture_source: texture_source).load
+    generate_lods ? asset.with_lods(lod_settings) : asset
   rescue error : ArgumentError | JSON::ParseException | TypeCastError | IndexError | KeyError | OverflowError
     raise Error.new("Invalid glTF asset: #{error.message}", cause: error)
   end
@@ -26,7 +44,19 @@ module Garnet::GLTF
 
     def info(io : IO) : G::ImageInfo
       data = @decoder.info(io)
-      G::ImageInfo.new(data.width, data.height, data.row_stride, @space, data.alpha_mode)
+      G::ImageInfo.new(data.width, data.height, data.row_stride, @space, data.alpha_mode, format: data.format)
+    end
+
+    def describe(io : IO) : Tuple(G::ImageInfo, G::TextureLayout?)
+      data, layout = @decoder.describe(io)
+      {G::ImageInfo.new(data.width, data.height, data.row_stride, @space, data.alpha_mode, format: data.format), layout}
+    end
+
+    def texture_data(io : IO) : G::TextureData?
+      data = @decoder.texture_data(io) || return
+      return data if data.color_space == @space
+      G::TextureData.new(data.format, data.width, data.height, data.levels,
+        color_space: @space, alpha_mode: data.alpha_mode)
     end
 
     def decode(io : IO) : G::Image
@@ -42,14 +72,17 @@ module Garnet::GLTF
     def initialize(@uri : String, @resolve : Proc(String, Content::Source)?)
     end
 
-    def open : IO
-      source = @lock.synchronize do
+    def resolved_source : Content::Source
+      @lock.synchronize do
         @source ||= begin
           resolve = @resolve || raise Error.new("External glTF image requires a dependency resolver")
           resolve.call(@uri)
         end
       end
-      source.open
+    end
+
+    def open : IO
+      resolved_source.open
     end
   end
 
@@ -59,18 +92,23 @@ module Garnet::GLTF
     private BIN_CHUNK  = 0x004e4942_u32
 
     @binary : Bytes?
+    @bin_file_offset : Int64? = nil
+    @file_source : Content::FileSource? = nil
     @buffers = [] of Bytes
     @textures = {} of Int32 => G::Texture
     @optional_images = {} of Int32 => Content::Source
-    @material_maps = {} of Tuple(Content::Source, G::ColorSpace) => G::Texture
+    @material_maps = {} of Tuple(Content::Source, G::ColorSpace, Bool) => G::Texture
     @materials = {} of Int32 => Tuple(G::Material3D, A::SurfaceInputs)
     @warnings = Set(String).new
 
     def initialize(encoded : Bytes, @resolve : Proc(String, Content::Source)?, @decoder : G::ImageDecoder?,
-                   @morph_weights : Array(Float32)?)
+                   @morph_weights : Array(Float32)?, *, @mipmaps : Bool = true, @max_texture_size : Int32 = 0,
+                   @texture_cache : Hash(String, G::Texture)? = nil, @texture_cache_lock : Mutex? = nil,
+                   @file_source : Content::FileSource? = nil,
+                   @texture_source : Proc(Content::Source, Content::Source)? = nil)
       json = encoded
       if encoded.size >= 4 && encoded[0, 4] == "glTF".to_slice
-        json, @binary = split_glb(encoded)
+        json, @binary, @bin_file_offset = split_glb(encoded)
       end
       @document = JSON.parse(String.new(json))
       raise Error.new("Expected glTF asset version 2.0") unless @document["asset"]["version"].as_s == "2.0"
@@ -127,12 +165,13 @@ module Garnet::GLTF
       A::Asset.new(nodes, skins, clips, warnings: @warnings.to_a)
     end
 
-    private def split_glb(bytes : Bytes) : Tuple(Bytes, Bytes?)
+    private def split_glb(bytes : Bytes) : Tuple(Bytes, Bytes?, Int64?)
       unless bytes.size >= 20 && LE.decode(UInt32, bytes[4, 4]) == 2 && LE.decode(UInt32, bytes[8, 4]) == bytes.size
         raise Error.new("Invalid GLB 2.0 header")
       end
       offset = 12_i64
       json = bin = nil
+      bin_offset : Int64? = nil
       while offset < bytes.size
         raise Error.new("Truncated GLB chunk header") if offset + 8 > bytes.size
         length = LE.decode(UInt32, bytes[offset, 4]).to_i64
@@ -147,10 +186,11 @@ module Garnet::GLTF
         when BIN_CHUNK
           raise Error.new("Duplicate GLB BIN chunk") if bin
           bin = data
+          bin_offset = offset + 8
         end
         offset += 8 + length
       end
-      {json || raise(Error.new("Missing GLB JSON chunk")), bin}
+      {json || raise(Error.new("Missing GLB JSON chunk")), bin, bin_offset}
     end
 
     private def list(name : String) : Array(JSON::Any)
